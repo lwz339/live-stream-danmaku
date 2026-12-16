@@ -2,6 +2,7 @@
 package repo
 
 import (
+	"context"
 	"time" //IsZero()
 
 	"github.com/charlesAcmen/livestream-danmaku/internal/model"
@@ -19,16 +20,18 @@ func NewMessageRepo(db *gorm.DB) *MessageRepo {
 	return &MessageRepo{db: db}
 }
 
-// CreateInBatches saves multiple messages efficiently.
-// This encapsulates the GORM logic so the Consumer doesn't need to know about GORM directly.
-// Used by the Kafka Consumer.
-func (r *MessageRepo) CreateInBatches(msgs []*model.DanmakuMessage) error {
+// PersistBatch uses GORM's default write transaction for one multi-row INSERT.
+// Generated IDs can be populated before commit fails. Keep retries independent.
+func (r *MessageRepo) PersistBatch(ctx context.Context, msgs []*model.DanmakuMessage) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	// Use len(msgs) as the batch size.
-	// This means "Insert all provided messages in one single SQL statement".
-	return r.db.CreateInBatches(msgs, len(msgs)).Error
+	rows := make([]model.DanmakuMessage, len(msgs))
+	for i, m := range msgs {
+		rows[i] = *m
+		rows[i].ID = 0
+	}
+	return r.db.WithContext(ctx).CreateInBatches(&rows, len(rows)).Error
 }
 
 // GetPlayBackDanmaku fetches messages for video playback

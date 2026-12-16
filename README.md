@@ -104,7 +104,7 @@
 
 - **Async Producer**：作为海量弹幕的缓冲池，异步写入，不阻塞广播链路
 - **Snappy 压缩 + 批量 Flush**：减少网络请求次数，提升吞吐
-- **Consumer Group + 批量落盘**：`dbWorker` 协程从 Channel 消费，攒够 batchSize 或超时后批量 `INSERT`，500万积压弹幕 2 分钟落盘
+- **Consumer Group + 批量落盘**：每个分区独立攒批，通过有界队列与顺序写库协程重叠读取和写入；批量 INSERT 提交成功后才标记消费位点。上文性能数据来自原始版本，当前实现需重新压测
 
 ### 4. 🛡️ 广播优化
 
@@ -241,8 +241,8 @@ go run cmd/benchmark/kafka/kafka.go
 | 参数 | 值 | 说明 |
 |------|----|------|
 | `FlushInterval` | 2s | DB 刷盘间隔 |
-| `MaxDBRetries` | 3 | DB 写入重试次数 |
-| `ChannelBufferSize` | 2000 | 消费者→Worker Channel 缓冲 |
+| `MaxBackoff` | 10s | 写库失败最大退避间隔 |
+| `WriteTimeout` | 10s | 单次写库事务超时 |
 | `BackoffDuration` | 500ms | 重试退避时间 |
 
 ---
@@ -292,9 +292,9 @@ broadcastToLocalClients (TypeStats)
 ## 📌 技术亮点
 
 - **信封协议设计**：`WsPacket` + `json.RawMessage` 延迟解析，路由层无需反序列化内部数据
-- **双缓冲落盘**：Consumer `dbWorker` 攒批写入，`buffer[:0]` 复用底层数组，零分配
-- **优雅退出**：Client `sync.Once` + `done` Channel；Consumer `Cleanup` 关闭 `msgChan` + `wg.Wait` 确保数据刷完
-- **Kafka 背压**：`msgChan` 满时阻塞 `ConsumeClaim`，自然限速
+- **分区攒批落盘**：各 ConsumeClaim 持有自己的 buffer 和容量 2 批的队列，单 worker 按顺序写库，读取与写库可重叠
+- **消费恢复**：会话取消时不确认未完成消息，由 Kafka 重放，允许重复
+- **Kafka 背压**：数据库失败时当前分区保留批次并重试，不提前推进位点
 - **Server 心跳**：Redis Key 带 TTL，Server 宕机后自动清理，在线数自动修正
 
 ---
@@ -323,3 +323,26 @@ broadcastToLocalClients (TypeStats)
 ## 📄 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源，欢迎 Star、Fork 和 PR！
+
+
+## 普通弹幕至少一次入库（Level 2）
+
+保障范围从 Kafka 已保存且仍在保留期内的合法消息开始。客户端发送、生产端确认和 Redis 广播不在此范围内。
+
+- 每个分区独立攒批，满 1000 条或每 2 秒刷新。一个顺序写库协程处理该分区，最多排队两批，队列满时暂停读取。
+- 使用原始弹幕表结构和普通批量 INSERT。GORM 默认写事务成功后才标记批次末尾的消息，Sarama 自动提交消费位点。
+- 单次写入超时 10 秒。失败后从 500 毫秒开始指数退避，最多间隔 10 秒。会话取消后，未提交位点的消息由 Kafka 重放。
+- 数据库提交结果不确定、位点提交前退出或主动重放时，可能重复入库。客户端重发也不去重。不要将这条链路用于扣费。
+- 非法消息会记录分区和位点并阻塞该分区。永久性数据库错误会持续重试。需监控积压并在消息过期前处理。
+
+启动仅执行 AutoMigrate，不删表。已运行过幂等版本的库会保留旧列和索引，仍可能有索引开销。
+可先用 SHOW CREATE TABLE danmaku_messages 核对结构。确认无需保留历史请求标识、旧版进程已停用后，才在维护窗口按实际存在的对象执行以下迁移。删除列会丢失列内数据。
+
+```sql
+ALTER TABLE danmaku_messages
+  DROP INDEX uk_persistence_key,
+  DROP COLUMN persistence_key,
+  DROP COLUMN request_id;
+```
+
+测试方法见[入库可靠性与吞吐对照测试](scripts/persistence-test/README.md)。
