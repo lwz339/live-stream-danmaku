@@ -119,7 +119,7 @@ func (c *Client) Close() {
 		close(c.done)
 		// 2. Close the physical connection
 		c.Socket.Close()
-		// Note: We DO NOT close c.Send here to prevent panic in workers
+		// Note: We DO NOT close c.Send here because the shard may still be processing events before leave
 		// logger.Log.Info("[CLIENT] Connection closed safely", zap.Uint64("uid", c.UserID))
 	})
 }

@@ -56,10 +56,10 @@
                                   │  │        WebSocket Manager         │    │
                                   │  │  ┌───────────────────────────┐  │    │
                                   │  │  │  Register / Unregister    │  │    │
-                                  │  │  │  Broadcast Channel        │  │    │
-                                  │  │  │  Rooms Map (RoomID→Clients)│ │    │
-                                  │  │  │  100 Broadcast Workers    │  │    │
-                                  │  │  │  sync.Pool (GC 优化)      │  │    │
+                                  │  │  │  Room uplink queues       │  │    │
+                                  │  │  │  Room counts + subscriptions│ │    │
+                                  │  │  │  Room fan-out             │  │    │
+                                  │  │  │  Connection shards        │  │    │
                                   │  │  └───────────────────────────┘  │    │
                                   │  └──────────┬──────────┬────────────┘    │
                                   └─────────────┼──────────┼─────────────────┘
@@ -108,10 +108,10 @@
 
 ### 4. 🛡️ 广播优化
 
-- **Sharding Workers**：100 个 `broadcastWorker` 协程并行消费 Job Channel，避免单点瓶颈
-- **sync.Pool 复用 Client 切片**：减少 GC 压力，避免频繁 `make([]*Client)`
-- **非阻塞 safeSend**：Client `Send` Channel 缓冲 4096，满时跳过而非阻塞 Worker
-- **读写锁分离**：`RLock` 广播遍历 + `Lock` 注册/注销，广播不阻塞连接管理
+- **按连接分片**：同一房间新连接轮流分配到各分片，连接存续期间固定归属。每个分片一个协程，按队列顺序处理加入、退出与广播。
+- **成员管理**：分片独占本地成员集合，广播共享只读消息内容，不再逐条复制成员快照。
+- **非阻塞 safeSend**：Client `Send` Channel 缓冲 4096，满时跳过该客户端
+- **背压**：分片队列满时发送方等待，可能延迟其他房间的广播和连接变更。仅保证同一订阅流对单个连接的投递顺序。
 
 ---
 
@@ -216,10 +216,9 @@ go run cmd/benchmark/kafka/kafka.go
 | 参数 | 值 | 说明 |
 |------|----|------|
 | `BroadCastInterVal` | 3s | 统计广播间隔 |
-| `BroadcastChanSize` | 1024 | Broadcast Channel 缓冲 |
-| `BroadcastJobChanSize` | 1000 | Worker Job Channel 缓冲 |
-| `WorkerCount` | 100 | 广播 Worker 协程数 |
-| `InitClientPoolCap` | 500 | sync.Pool 初始切片容量 |
+| `uplinkCount` / `uplinkQueueSize` | 4 / 256 | 上行分片数 / 每片队列容量 |
+| `publishBatchSize` | 64 | 单次 Redis Pipeline 最多发布条数 |
+| `defaultShards` / `shardQueueSize` | 16 / 256 | 下行分片数 / 每片事件队列容量 |
 
 ### Client 常量 (`internal/ws/client.go`)
 
@@ -267,7 +266,7 @@ Client ──WS──► Handler ──► Router (TypeDanmaku)
                                   broadcastToLocalClients
                                            │
                                            ▼
-                                  100 Workers ──► Client.Send
+                                  Shard ──► Client.Send ──► WritePump
 ```
 
 ### 在线人数 / 点赞数广播流程

@@ -34,19 +34,23 @@ func InitRedisClient() *redis.Client {
 	return rdb
 }
 
-// PublishToRoom sends a message to a specific room's Redis channel.
-func PublishToRoom(rdb *redis.Client, roomID string, payload []byte) {
+type RoomMessage struct {
+	RoomID  string
+	Payload []byte
+}
+
+// PublishToRooms preserves separate Pub/Sub messages in a single round trip.
+func PublishToRooms(rdb *redis.Client, batch []RoomMessage) {
 	ctx, cancel := context.WithTimeout(context.Background(), RedisCancelTimeout)
 	defer cancel()
-
-	channel := fmt.Sprintf(KeyRoomPubSub, roomID)
-
-	err := rdb.Publish(ctx, channel, payload).Err()
+	_, err := rdb.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, msg := range batch {
+			pipe.Publish(ctx, fmt.Sprintf(KeyRoomPubSub, msg.RoomID), msg.Payload)
+		}
+		return nil
+	})
 	if err != nil {
-		logger.Log.Error("[REDIS INFRA] Publish failed",
-			zap.String("room", roomID),
-			zap.Error(err),
-		)
+		logger.Log.Error("[REDIS INFRA] Publish pipeline failed", zap.Int("batch_size", len(batch)), zap.Error(err))
 	}
 }
 
@@ -195,7 +199,7 @@ func GetRoomLikes(rdb *redis.Client, roomID string) uint64 {
 	key := fmt.Sprintf(KeyRoomLikes, roomID)
 
 	val, err := rdb.Get(ctx, key).Result()
-	if err != nil {	
+	if err != nil {
 		if err == redis.Nil {
 			return 0
 		}

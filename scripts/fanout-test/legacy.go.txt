@@ -1,0 +1,43 @@
+package ws
+
+import (
+	"context"
+	"github.com/charlesAcmen/livestream-danmaku/internal/logger"
+	"github.com/gorilla/websocket"
+	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// Run only the production subscriber, local fan-out and per-client writer.
+func TestFanoutServer(t *testing.T) {
+	logger.Log = zap.NewNop()
+	db := redis.NewClient(&redis.Options{Addr: "redis:6379"})
+	if err := db.Ping(context.Background()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{Rooms: make(map[string]map[*Client]struct{}), cancelSub: make(map[string]context.CancelFunc), RedisClient: db, clientPool: sync.Pool{New: func() any { return make([]*Client, 0, InitClientPoolCap) }}}
+	// BASELINE_WORKERS
+	var registered atomic.Uint64
+	var up websocket.Upgrader
+	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		uid, _ := strconv.ParseUint(r.URL.Query().Get("id"), 10, 64)
+		cl := NewClient(uid, "u", "0", c)
+		m.handleRegister(cl)
+		registered.Add(1)
+		defer m.handleUnregister(cl)
+		cl.WritePump()
+	})
+	http.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(strconv.FormatUint(registered.Load(), 10)))
+	})
+	t.Fatal(http.ListenAndServe(":8080", nil))
+}

@@ -1,0 +1,20 @@
+x-app: &app
+  image: redis:latest
+  entrypoint: ["sleep", "infinity"]
+  cpus: 4
+  mem_limit: 4g
+  environment:
+    GOMAXPROCS: "4"
+  ulimits:
+    nofile: 65536
+services:
+  server: *app
+  benchmark: *app
+  redis:
+    image: redis:latest
+    cpus: 1
+    mem_limit: 512m
+networks:
+  default:
+    driver: bridge
+    internal: true

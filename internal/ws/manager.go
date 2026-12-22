@@ -4,6 +4,7 @@ import (
 	"context" // context is used to manage the lifecycle of the Redis client
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"math/rand"
 	"os"
 	"sync"
@@ -17,12 +18,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// Job structure
-type BroadcastJob struct {
-	Clients []*Client // The slice obtained from Pool
-	Payload []byte
-}
-
 // Manager is responsible for managing all websocket clients and the Redis connection
 type Manager struct {
 	// ServerID is a unique identifier for this running instance.
@@ -35,26 +30,15 @@ type Manager struct {
 	// Unregister channel: when a client disconnects, send the client pointer to the channel
 	Unregister chan *Client
 
-	// Broadcast channel: when a new message is to be broadcast, send the []byte to the channel
-	Broadcast chan *model.WsPacket
+	// Each room uses one FIFO queue. A full queue backpressures its senders.
+	roomSeed maphash.Seed
+	uplinks  [uplinkCount]chan infra.RoomMessage
 
-	// Rooms: Map of RoomID -> Set of Clients
-	Rooms map[string]map[*Client]struct{}
-
-	//Store cancel functions to stop Redis subscriptions
-	cancelSub map[string]context.CancelFunc
-
-	mu sync.RWMutex // Protects the Rooms map
-
-	//Read and write mutex lock
-	//RLock() when multiple routines read room map to broadcast simultaneously,
-	//non blocking
-
-	// Reducing GC pressure by avoiding frequent make([]*Client).
-	clientPool sync.Pool
-	// Channel to distribute broadcast tasks to background workers
-	broadcastJobChan chan *BroadcastJob
-
+	mu          sync.RWMutex
+	rooms       map[string]*roomState
+	firstShard  int // Rotate the starting shard across small rooms.
+	connections map[*Client]int
+	shards      []chan fanoutEvent
 	// Map of RoomID -> Count of likes
 	localLikes map[string]uint64
 	likesMu    sync.Mutex
@@ -67,11 +51,11 @@ type Manager struct {
 }
 
 const (
-	BroadCastInterVal    = 3 * time.Second
-	InitClientPoolCap    = 500
-	BroadcastChanSize    = 1024
-	BroadcastJobChanSize = 1000
-	WorkerCount          = 100
+	BroadCastInterVal = 3 * time.Second
+	defaultShards     = 16
+	uplinkCount       = 4
+	uplinkQueueSize   = 256
+	publishBatchSize  = 64
 )
 
 func NewManager() *Manager {
@@ -84,32 +68,34 @@ func NewManager() *Manager {
 	brokers := []string{"127.0.0.1:9092"}
 	rdb := infra.InitRedisClient()
 	producer := infra.InitKafkaProducer(brokers)
-	return &Manager{
-		ServerID:   serverID,
-		Register:   make(chan *Client),
-		Unregister: make(chan *Client),
-		Broadcast:  make(chan *model.WsPacket, BroadcastChanSize), // Buffer to handle spikes
-		localLikes: make(map[string]uint64),
-		Rooms:      make(map[string]map[*Client]struct{}),
-		cancelSub:  make(map[string]context.CancelFunc),
-		clientPool: sync.Pool{
-			New: func() interface{} {
-				// Pre-allocate a reasonable capacity
-				// It will grow automatically if needed.
-				return make([]*Client, 0, InitClientPoolCap)
-			},
-		},
-		// Initialize Job Channel
-		broadcastJobChan: make(chan *BroadcastJob, BroadcastJobChanSize),
-		RedisClient:      rdb,
-		KafkaProducer:    producer,
+	m := &Manager{
+		ServerID:      serverID,
+		Register:      make(chan *Client),
+		Unregister:    make(chan *Client),
+		roomSeed:      maphash.MakeSeed(),
+		localLikes:    make(map[string]uint64),
+		RedisClient:   rdb,
+		KafkaProducer: producer,
 	}
+	m.initFanout(defaultShards)
+	for i := range m.uplinks {
+		m.uplinks[i] = make(chan infra.RoomMessage, uplinkQueueSize)
+	}
+	return m
 }
 
 // Creates the main loop for the manager.
 func (m *Manager) Start() {
 	logger.Log.Info("[MANAGER] Multi-room Manager started")
-	m.StartWorkers()
+
+	for _, q := range m.uplinks {
+		go runUplink(q, func(batch []infra.RoomMessage) {
+			for _, msg := range batch {
+				infra.PushToInput(m.KafkaProducer, infra.DanmakuSaveTopic, msg.Payload)
+			}
+			infra.PublishToRooms(m.RedisClient, batch)
+		})
+	}
 	statsTicker := time.NewTicker(BroadCastInterVal)
 	defer statsTicker.Stop()
 
@@ -119,8 +105,6 @@ func (m *Manager) Start() {
 			m.handleRegister(client)
 		case client := <-m.Unregister:
 			m.handleUnregister(client)
-		case packet := <-m.Broadcast:
-			m.handleBroadcast(packet)
 		case <-statsTicker.C:
 			// Do NOT call m.broadcastStats() directly here.
 			// broadcastStats involves Redis I/O and loops through all rooms.
@@ -131,38 +115,7 @@ func (m *Manager) Start() {
 	}
 }
 
-// StartWorkers should be called inside Manager.Start()
-func (m *Manager) StartWorkers() {
-	for i := 0; i < WorkerCount; i++ {
-		go m.broadcastWorker()
-	}
-}
-
-// broadcastWorker consumes jobs from the channel and sends messages to clients.
-func (m *Manager) broadcastWorker() {
-	for job := range m.broadcastJobChan {
-		// 1. Iterate and Send
-		for _, client := range job.Clients {
-			m.safeSend(client, job.Payload)
-		}
-
-		// 2. Return the slice to the Pool HERE
-		// The worker is responsible for cleanup
-		m.clientPool.Put(job.Clients)
-	}
-}
-
-// safeSend attempts to send a message without panicking
 func (m *Manager) safeSend(client *Client, payload []byte) {
-	// no more panic cause manager will not close send channel
-	// defer func() {
-	// 	if r := recover(); r != nil {
-	// 		// Just catch the panic if the channel was closed
-	// 		// This is a last-resort protection  (though we try to avoid closing Send)
-	// 		logger.Log.Warn("[MANAGER] Panic in safeSend", zap.Any("recover", r))
-	// 	}
-	// }()
-
 	select {
 	case client.Send <- payload:
 	default:
@@ -172,111 +125,73 @@ func (m *Manager) safeSend(client *Client, payload []byte) {
 	}
 }
 
-func (m *Manager) handleRegister(client *Client) {
-	//write lock
+func (m *Manager) handleRegister(c *Client) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// 1. Initialize room map if it's the first client in this room on THIS server
-	if _, ok := m.Rooms[client.RoomID]; !ok {
-		m.Rooms[client.RoomID] = make(map[*Client]struct{})
-		// 1. Create a cancelable context for this room's subscription
-		// no timeout:cancel() is called when empty room,server closing or unsubscribe
+	if _, exists := m.connections[c]; exists {
+		return
+	}
+	room := m.rooms[c.RoomID]
+	if room == nil {
+		room = &roomState{next: m.firstShard}
+		m.firstShard = (m.firstShard + 1) % len(m.shards)
+		m.rooms[c.RoomID] = room
+	}
+	shard := room.next
+	room.next = (shard + 1) % len(m.shards)
+	m.connections[c] = shard
+	m.shards[shard] <- fanoutEvent{kind: join, room: room, client: c}
+	room.count++
+	if room.count == 1 {
 		ctx, cancel := context.WithCancel(context.Background())
-		m.cancelSub[client.RoomID] = cancel
-		// 2. Start a background goroutine to listen to THIS room's Redis channel
-		// Pass context to subscriber
-		go m.subscribeToRoom(ctx, client.RoomID)
-		logger.Log.Info("[MANAGER] New room created on server", zap.String("room", client.RoomID))
+		room.cancel = cancel
+		go m.subscribeToRoom(ctx, c.RoomID, room)
 	}
-
-	//struct{} is type,second {} is initializing instance
-	m.Rooms[client.RoomID][client] = struct{}{}
-
-	// Async Redis update: Online Count
-	// because Incr involves network I/O,TCP round trip,queue in redis,
-	// potentially blocking,timeout,shaking etc.
-	// go infra.UpdateOnlineCount(m.RedisClient, client.RoomID, 1)
-	// Reason: We use heartbeat in broadcastStats now.
-	// logger.Log.Info("[MANAGER] Client registered",
-	// 	zap.Uint64("uid", client.UserID),
-	// 	zap.String("room", client.RoomID),
-	// 	zap.Int("total", len(m.Rooms[client.RoomID])))
 }
-func (m *Manager) handleUnregister(client *Client) {
+
+func (m *Manager) handleUnregister(c *Client) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if clients, ok := m.Rooms[client.RoomID]; ok {
-		if _, ok := clients[client]; ok {
-			delete(clients, client)
-			// Do NOT close(client.Send) here if workers are still using it.
-			// close(client.Send)
-			client.Close()
-			// logger.Log.Info(
-			// 	"[MANAGER] Client disconnected",
-			// 	zap.Uint64("userID", client.UserID),
-			// 	zap.Int("total", len(clients)),
-			// )
-			// Clean up room and STOP subscription if last client leaves
-			if len(clients) == 0 {
-				delete(m.Rooms, client.RoomID)
-				if cancel, exists := m.cancelSub[client.RoomID]; exists {
-					cancel() // Signals subscribeToRoom to exit
-					delete(m.cancelSub, client.RoomID)
-					logger.Log.Info("[MANAGER] Room subscription stopped", zap.String("room", client.RoomID))
-				}
-			}
-			// Async Redis update: Decr Online Count
-			// go infra.UpdateOnlineCount(m.RedisClient, client.RoomID, -1)
-			// We use heartbeat in broadcastStats now.
-		}
+	shard, ok := m.connections[c]
+	if !ok {
+		m.mu.Unlock()
+		return
 	}
+	delete(m.connections, c)
+	room := m.rooms[c.RoomID]
+	m.shards[shard] <- fanoutEvent{kind: leave, room: room, client: c}
+	room.count--
+	if room.count == 0 {
+		room.cancel()
+		delete(m.rooms, c.RoomID)
+	}
+	m.mu.Unlock()
+	c.Close()
 }
-func (m *Manager) handleBroadcast(packet *model.WsPacket) {
-	// Serialize the envelope for distribution
+
+func (m *Manager) enqueueDanmaku(packet *model.WsPacket) {
 	payload, err := json.Marshal(packet)
 	if err != nil {
 		logger.Log.Error("[MANAGER] Marshal failed", zap.Error(err))
 		return
 	}
-
-	switch packet.Type {
-	// Case A: Danmaku (User generated)
-	// Send to Redis (so other servers see it).
-	// Send to Kafka (for history storage).
-	// Note: We do NOT call m.broadcastToLocalClients here.
-	// Why? Because Redis Sub goroutine will receive it and call broadcastToLocalClients.
-	// If we call it here, the local user will see the message twice!
-	case model.TypeDanmaku:
-		m.processDanmaku(packet.RoomID, payload)
-	// Case B: Like (User generated)
-	// Send to Redis (real-time).
-	// Skip Kafka (usually likes are just counters, detailed logs might not be needed).
-	case model.ActionLike:
-	// that is not gonna happen cause like packet will not be sent in broadcast channel
-	// m.processLike(packet)
-	// Case A: Stats (Generated locally, sent locally)
-	// Do NOT send to Redis (avoids broadcast storm).
-	// Do NOT send to Kafka (no need to save transient stats).
-	case model.TypeStats:
-		m.broadcastToLocalClients(packet.RoomID, payload)
-	default:
-		logger.Log.Warn("[MANAGER] Unknown packet type", zap.Int("type", packet.Type))
-	}
+	shard := maphash.String(m.roomSeed, packet.RoomID) % uplinkCount
+	m.uplinks[shard] <- infra.RoomMessage{RoomID: packet.RoomID, Payload: payload}
 }
 
-// processDanmaku handles user messages.
-// Strategy: Persist to Kafka + Broadcast to All Servers (via Redis).
-func (m *Manager) processDanmaku(roomID string, data []byte) {
-	// Async IO to Redis and Kafka
-
-	// 1. Persistence (Kafka)
-	infra.PushToInput(m.KafkaProducer, infra.DanmakuSaveTopic, data)
-
-	// 2. Distribution (Redis Pub/Sub)
-	// This ensures clients on other servers also receive this danmaku.
-	infra.PublishToRoom(m.RedisClient, roomID, data)
+// Drain only messages already queued. Sparse traffic never waits for a timer.
+// The callback must consume the slice before returning.
+func runUplink(q <-chan infra.RoomMessage, publish func([]infra.RoomMessage)) {
+	batch := make([]infra.RoomMessage, 0, publishBatchSize)
+	for first := range q {
+		batch = append(batch, first)
+		n := min(len(q), publishBatchSize-1)
+		for range n {
+			batch = append(batch, <-q)
+		}
+		publish(batch)
+		clear(batch)
+		batch = batch[:0]
+	}
 }
 
 // processLike handles user likes.
@@ -304,9 +219,13 @@ func (m *Manager) broadcastStats() {
 	// 1. Iterate over all active rooms on this server
 	// We need to fetch and broadcast stats for EACH room separately.
 	m.mu.RLock()
-	localStats := make(map[string]int)
-	for roomID, clients := range m.Rooms {
-		localStats[roomID] = len(clients)
+	type snapshot struct {
+		room  *roomState
+		count int
+	}
+	localStats := make(map[string]snapshot)
+	for roomID, room := range m.rooms {
+		localStats[roomID] = snapshot{room, room.count}
 	}
 
 	m.mu.RUnlock()
@@ -315,7 +234,8 @@ func (m *Manager) broadcastStats() {
 	// 3s interval -> 7s TTL (Interval * 2 + 1s)
 	reportTTL := BroadCastInterVal*2 + time.Second
 
-	for roomID, count := range localStats {
+	for roomID, state := range localStats {
+		count := state.count
 		// online, likes := infra.GetRoomStats(m.RedisClient, roomID)
 
 		// STEP A: Report "I am alive and I have X users" to Redis
@@ -352,19 +272,12 @@ func (m *Manager) broadcastStats() {
 			logger.Log.Error("[MANAGER] Marshal stats packet failed", zap.Error(err))
 			continue
 		}
-		// Non-blocking send to self (avoid deadlock if channel is full)
-		// select {
-		// case m.Broadcast <- packet:
-		// default:
-		// 	logger.Log.Warn("[MANAGER] Broadcast channel full, skipping stats", zap.String("room", roomID))
-		// }
-
-		m.broadcastToLocalClients(roomID, payload)
+		m.broadcastToLocalClients(state.room, payload)
 	}
 }
 
 // subscribeToRoom listens to a specific Redis channel for a room
-func (m *Manager) subscribeToRoom(ctx context.Context, roomID string) {
+func (m *Manager) subscribeToRoom(ctx context.Context, roomID string, room *roomState) {
 	// Channel name: e.g., "room:1001:pubsub"
 	channelName := fmt.Sprintf(infra.KeyRoomPubSub, roomID)
 	//context.Background(): a default context that never cancels, never expires, and has no values.
@@ -391,53 +304,7 @@ func (m *Manager) subscribeToRoom(ctx context.Context, roomID string) {
 			}
 			// msg.Payload is the JSON string
 			// Now we broadcast this message to all local clients in this room.
-			m.broadcastToLocalClients(roomID, []byte(msg.Payload))
+			m.broadcastToLocalClients(room, []byte(msg.Payload))
 		}
 	}
-}
-
-// broadcastToLocalClients sends raw bytes to all clients in a specific room.
-func (m *Manager) broadcastToLocalClients(roomID string, payload []byte) {
-	//read lock
-	m.mu.RLock()
-	clients, ok := m.Rooms[roomID]
-	if !ok {
-		m.mu.RUnlock()
-		return
-	}
-	// Get from pool
-	targetClients := m.clientPool.Get().([]*Client)
-	targetClients = targetClients[:0] // Reset length
-	for c := range clients {
-		targetClients = append(targetClients, c)
-	}
-	m.mu.RUnlock()
-
-	job := &BroadcastJob{
-		Clients: targetClients,
-		Payload: payload,
-	}
-	// 4. Non-blocking Dispatch to Workers
-	select {
-	case m.broadcastJobChan <- job:
-		// Success: Worker will handle it
-	default:
-		// Failsafe: If workers are too slow, we must drop the job
-		// and return the slice to pool immediately to prevent leak
-		logger.Log.Warn("[MANAGER] Broadcast job queue full, dropping message", zap.String("room", roomID))
-		m.clientPool.Put(targetClients)
-	}
-	// Sending to clients outside of Global Lock
-	// for _, client := range targetClients {
-	// 	select {
-	// 	case client.Send <- payload:
-	// 	default:
-	// 		// FIX: Do NOT modify the map (delete) inside RLock.
-	// 		// Instead, just close the channel and let WritePump handle the error
-	// 		// delete(clients, client)
-	// 		logger.Log.Warn("[MANAGER] Client buffer full, skipping message",
-	// 			zap.Uint64("uid", client.UserID),
-	// 		)
-	// 	}
-	// }
 }
